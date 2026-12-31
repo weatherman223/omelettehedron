@@ -187,6 +187,8 @@ pub struct CombinedPlan {
     pub tp_threads: usize,
     pub opt_threads: usize,
     pub tier: Tier,
+    /// whether `--tier` was given
+    pub tier_given: bool,
     pub opt_tier: OptTier,
 }
 
@@ -246,6 +248,7 @@ impl CombinedSetup {
             tp_threads,
             opt_threads,
             tier,
+            tier_given: self.tier.is_some(),
             opt_tier,
         })
     }
@@ -407,7 +410,7 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
     let dir = table_dir(a.tables.tables.as_deref());
     let tier = two_phase_tier(a.tier, &dir, a.tables.move_set(), "--tier", quiet)?;
     p.install(|| {
-        with_two_phase!(&a.tables, tier, quiet, |t| {
+        with_two_phase!(&a.tables, tier, a.tier.is_some(), quiet, |t| {
             let solve = |job: &Job, text: &Text| {
                 let tracker = Tracker::new(Source::TwoPhase);
                 two_phase_one(&t, job, &limits, every, d, text, &tracker);
@@ -600,7 +603,7 @@ fn both(a: &CombinedArgs) -> Result<(), Error> {
     let plan = a.setup.plan(quiet, a.output.verbose)?;
     let pools = (pool(Some(plan.tp_threads))?, pool(Some(plan.opt_threads))?);
     let tables = &a.setup.tables;
-    with_two_phase!(tables, plan.tier, quiet, |t| {
+    with_two_phase!(tables, plan.tier, plan.tier_given, quiet, |t| {
         let ot = optimal_tables(tables, plan.opt_tier, quiet)?;
         with_bounds!(&ot, |b| {
             let both = Both {

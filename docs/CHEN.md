@@ -320,6 +320,10 @@ pruning a phase 2 this large.
   first-solution lead is real on the small and tiny tiers. On 48 threads it is gone by about
   0.1 s on the small tier and 1 s on the tiny tier; on one thread it lasts longer.
 
+**Update.** The first point has an answer: with phase-2 moves that may be any moves, only the
+3.4 × 10¹¹ phase-1-solved positions need distances, and only those near solved matter. The solver
+now searches this way before the two-phase search; see [HALFWAY.md](HALFWAY.md).
+
 The God's-number side of the proposal (an upper bound of 14 plus the phase-2 maximum) needs the
 largest phase-2 distance from the 3.4 × 10¹¹ phase-1-solved positions. A search for it covers
 the whole phase-2 space; we did not run one.

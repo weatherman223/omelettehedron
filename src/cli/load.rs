@@ -2,12 +2,12 @@
 //! table loading, for every command that loads tables. What is loaded or generated is said on
 //! stderr unless the command is quiet.
 
-use super::args::TableArgs;
+use super::args::{Halfway, TableArgs};
 use super::Error;
 use omelettehedron::autotier;
 use omelettehedron::cube::MoveSet;
 use omelettehedron::optimal::tables::{OptTables, OptTier};
-use omelettehedron::tables::Tier;
+use omelettehedron::tables::{AeIndex, Tables, Tier};
 use std::path::Path;
 
 #[cfg(not(target_family = "wasm"))]
@@ -84,12 +84,67 @@ pub fn optimal_tables(tab: &TableArgs, tier: OptTier, quiet: bool) -> Result<Opt
     OptTables::load(&dir, tier, tab.move_set(), !quiet).map_err(|e| table_error(&dir, &e))
 }
 
+/// Load the tables of the search through the halfway set beside the two-phase tables `t` of
+/// `tier`, as `--halfway` asks. Like all missing tables, they are generated, unless the tier was
+/// not asked for (`generate`).
+pub fn halfway<I: AeIndex>(
+    tab: &TableArgs,
+    tier: Tier,
+    generate: bool,
+    t: &mut Tables<I>,
+    dir: &Path,
+    verbose: bool,
+) -> Result<(), Error> {
+    use omelettehedron::halfway::tables::FILE;
+    let auto = tab.halfway == Halfway::Auto;
+    let want = match tab.halfway {
+        Halfway::Off => false,
+        Halfway::On => true,
+        // (32-bit targets have little room beside the medium tier)
+        Halfway::Auto => {
+            matches!(tier, Tier::Medium | Tier::Large) && cfg!(target_pointer_width = "64")
+        }
+    };
+    if !want {
+        return Ok(());
+    }
+    if !t.halfway_fits() {
+        if auto {
+            return Ok(());
+        }
+        return Err(
+            "--halfway on needs the small, medium or large tier, and face turns only".into(),
+        );
+    }
+    if auto && !generate && !dir.join(FILE).exists() {
+        if verbose {
+            eprintln!(
+                "no {FILE}: `omelettehedron gen two-phase --tier {}` makes it (0.5 GB): \
+                 short solutions several times sooner",
+                tier.name()
+            );
+        }
+        return Ok(());
+    }
+    match t.load_halfway(dir, verbose) {
+        // (no room: solve without it)
+        Err(e) if auto && e.kind() == std::io::ErrorKind::Other => {
+            if verbose {
+                eprintln!("going on without {FILE}: {e}");
+            }
+            Ok(())
+        }
+        r => r.map_err(|e| table_error(dir, &e)),
+    }
+}
+
 /// Load (generating if needed) the two-phase tables of `$tier` with the options `$tab`, saying
-/// what is loaded or generated on stderr unless `$quiet`, and evaluate `$body` with `$t` bound
+/// what is loaded or generated on stderr unless `$quiet` (`$generate`: whether the tier was asked
+/// for, see [`halfway`]), and evaluate `$body` with `$t` bound
 /// to them (each tier has its own index type); table errors are returned from the enclosing
 /// function.
 macro_rules! with_two_phase {
-    ($tab:expr, $tier:expr, $quiet:expr, |$t:ident| $body:expr) => {{
+    ($tab:expr, $tier:expr, $generate:expr, $quiet:expr, |$t:ident| $body:expr) => {{
         use ::omelettehedron::light::AeLight;
         use ::omelettehedron::tables::{AeRelabel, AeSym, Tables, Tier};
         let tab: &$crate::cli::args::TableArgs = $tab;
@@ -115,16 +170,19 @@ macro_rules! with_two_phase {
                 $body
             }
             Tier::Small => {
-                let $t = Tables::load(&dir, AeSym::new(false), moves, verbose).map_err(err)?;
+                let mut $t = Tables::load(&dir, AeSym::new(false), moves, verbose).map_err(err)?;
+                $crate::cli::load::halfway(tab, tier, $generate, &mut $t, &dir, verbose)?;
                 $body
             }
             Tier::Medium => {
-                let $t = Tables::load(&dir, AeSym::new(true), moves, verbose).map_err(err)?;
+                let mut $t = Tables::load(&dir, AeSym::new(true), moves, verbose).map_err(err)?;
+                $crate::cli::load::halfway(tab, tier, $generate, &mut $t, &dir, verbose)?;
                 $body
             }
             Tier::Large => {
-                let $t =
+                let mut $t =
                     Tables::load_with(&dir, AeSym::new(true), true, moves, verbose).map_err(err)?;
+                $crate::cli::load::halfway(tab, tier, $generate, &mut $t, &dir, verbose)?;
                 $body
             }
             Tier::Huge => {

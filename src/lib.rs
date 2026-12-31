@@ -54,6 +54,7 @@ pub mod coord;
 pub mod cube;
 pub mod fast;
 pub mod geometry;
+pub mod halfway;
 pub mod info;
 pub mod light;
 pub mod mem;

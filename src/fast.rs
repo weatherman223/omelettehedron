@@ -55,7 +55,7 @@ pub struct FastTables {
     cmp6: Box<[[u8; 64]; 64]>,
     /// per geometric symmetry: label map (relabel), position gather (reposition), flips
     /// (padded to 32 symmetries so that `& 31` replaces bounds checks)
-    relab_map: [[u8; 16]; 32],
+    pub(crate) relab_map: [[u8; 16]; 32],
     repos_gather: [[u8; 16]; 32],
     relab_bits: [[u8; 16]; 32],
     pub(crate) flip_t: Box<[[u64; 64]; 32]>,

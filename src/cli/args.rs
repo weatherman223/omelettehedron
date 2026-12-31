@@ -112,6 +112,21 @@ pub struct TableArgs {
     /// (writing nothing) if free memory falls below it
     #[arg(long, value_name = "GB", default_value_t = 0.0)]
     pub min_free_memory: f64,
+    /// Two-phase solver, face turns: search through the halfway set first (positions whose
+    /// A-centres are solved and whose edges are home up to cycling), which finds short solutions
+    /// several times sooner. It needs halfway.prun (0.5 GB). auto: with the medium and large
+    /// tiers; on: also with the small tier
+    #[arg(long, value_enum, default_value_t = Halfway::Auto, value_name = "WHEN")]
+    pub halfway: Halfway,
+}
+
+/// `--halfway`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Halfway {
+    /// with the medium and large tiers
+    Auto,
+    On,
+    Off,
 }
 
 /// A move family for `--moves`.

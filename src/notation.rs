@@ -126,7 +126,7 @@ impl Frame {
     }
 
     /// Physical face at internal face `f`.
-    fn physical_face(&self, f: usize) -> usize {
+    pub(crate) fn physical_face(&self, f: usize) -> usize {
         face_of_normal(mat_vec(&self.0, FACES[f]))
     }
 

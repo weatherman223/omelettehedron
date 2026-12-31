@@ -214,7 +214,7 @@ const MAGIC5: [u8; 8] = *b"FTOPRUN5";
 
 /// Read the words of a table file with magic `magic`, `n` entries and `words` words, and its
 /// histogram.
-fn load_file(
+pub(crate) fn load_file(
     path: &Path,
     magic: [u8; 8],
     n: usize,
@@ -272,7 +272,7 @@ pub fn save_words(path: &Path, n: usize, hist: &[u64], data: &[u64]) -> std::io:
 }
 
 /// [`save_words`] with file magic `magic`.
-fn save_file(
+pub(crate) fn save_file(
     path: &Path,
     magic: [u8; 8],
     n: usize,

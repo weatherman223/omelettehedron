@@ -133,7 +133,7 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
     let dir = table_dir(a.tables.tables.as_deref());
     let tier = two_phase_tier(a.tier, &dir, a.tables.move_set(), "--tier", out.quiet)?;
     threads.install(|| {
-        with_two_phase!(&a.tables, tier, out.quiet, |t| {
+        with_two_phase!(&a.tables, tier, a.tier.is_some(), out.quiet, |t| {
             let s = bench::run(
                 &t,
                 tier.name(),

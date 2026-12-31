@@ -12,6 +12,7 @@
 use crate::cube::*;
 use crate::fast::*;
 use crate::geometry::{transpose, Mat, IDENTITY};
+use crate::halfway::search::{End, Found, TwoPhase};
 use crate::notation::*;
 use crate::optimal::sym::sym48;
 use crate::orientation::rotations;
@@ -1667,13 +1668,100 @@ pub fn solve_watched<I: AeIndex>(
     // The search is compiled once per move-set size, so the face metric runs the same code as
     // without slices.
     if t.moves.slice {
-        solve_n::<I, MAX_MOVES>(t, cube, frame, limits, report, watch)
-    } else {
-        solve_n::<I, N_MOVES>(t, cube, frame, limits, report, watch)
+        return solve_n::<I, MAX_MOVES>(t, cube, frame, limits, report, watch, None);
+    }
+    let start = Instant::now();
+    let Some(found) = through_halfway(t, &cube, frame, limits, report, watch, start) else {
+        return solve_n::<I, N_MOVES>(t, cube, frame, limits, report, watch, None);
+    };
+    if found.end == End::Open {
+        return solve_n::<I, N_MOVES>(t, cube, frame, limits, report, watch, Some((start, found)));
+    }
+    if report == Report::Best {
+        if let Some(s) = &found.solution {
+            println!("{}", format_moves(s));
+        }
+    }
+    let optimal = found.end == End::Optimal;
+    if optimal {
+        watch.bound(Bound::Lower(found.lower));
+    }
+    Outcome {
+        length: found.solution.as_ref().map(Vec::len),
+        solution: found.solution,
+        solutions_found: found.solutions,
+        nodes: found.nodes,
+        leaves: 0,
+        leaves_by_side: [0; 2],
+        elapsed: start.elapsed().as_secs_f64(),
+        optimal,
+        events: found.events,
     }
 }
 
-/// [`solve_watched`] with `N` internal moves (`t.moves.n_moves()`).
+/// The search through the halfway set ([`crate::halfway`]), if its tables are loaded and it can
+/// do what is asked: face turns, any final orientation, no count of solutions.
+/// `FTO_HALFWAY=0` turns it off (to compare), and so does `FTO_FULL_PROOF=1`.
+fn through_halfway<I: AeIndex>(
+    t: &Tables<I>,
+    cube: &Cube,
+    frame: Frame,
+    limits: &Limits,
+    report: Report,
+    watch: &Watch,
+    start: Instant,
+) -> Option<Found> {
+    let (hw, ix) = (t.halfway.as_ref()?, t.ae_ix.sym()?);
+    let asked = limits.max_solutions.is_none()
+        && limits.max_depth.is_none()
+        && limits.orientation.is_none()
+        && !t.moves.slice;
+    // With the joint tables of the large tier, proofs alone are faster without it: ten 19-move
+    // scrambles on 4 threads 109.5 s, against 141.7 s with its solutions first and 136.5 s with the
+    // two taking turns. (With the medium tier: 40 17-move scrambles on one thread 8.1 s against
+    // 13.1 s, the ten 19-move ones 148.6 s against 136.0 s, with solutions on the way.)
+    let proof = limits.is_optimal() && !limits.improve && !watch.improve;
+    let off = full_proof() || std::env::var("FTO_HALFWAY").is_ok_and(|v| v == "0");
+    if !asked || off || (proof && t.cbe.is_some()) {
+        return None;
+    }
+    let twin = cube.conjugate(&SWAP_AB)?;
+    let h = [cube, &twin].map(|c| t.exact_fast(&fast().of(c)).0);
+    // the rest of a solution of at most `max` moves, by the two-phase search: once its
+    // iterations up to depth `max - 1` are complete, there is none that it has not found
+    let rest = |c: Cube, fr: Frame, max: usize| {
+        let l = Limits {
+            max_length: Some(max),
+            max_depth: Some(max.saturating_sub(1)),
+            time: limits.time.map(|t| t.saturating_sub(start.elapsed())),
+            cancel_after: (limits.cancel_after).map(|t| t.saturating_sub(start.elapsed())),
+            ..Limits::default()
+        };
+        let quiet = Watch::default();
+        solve_n::<I, N_MOVES>(t, c, fr, &l, Report::Quiet, &quiet, None).solution
+    };
+    let two_phase = TwoPhase {
+        rest: &rest,
+        hand_over: t.cbe.is_some(),
+    };
+    Some(crate::halfway::search::solve(
+        hw,
+        ix,
+        &t.ae,
+        cube,
+        h,
+        frame,
+        t.moves.wide,
+        limits,
+        report,
+        watch,
+        start,
+        &two_phase,
+    ))
+}
+
+/// [`solve_watched`] with `N` internal moves (`t.moves.n_moves()`). `prior`: when the solve
+/// started, and what the search through the halfway set found, to go on from.
 fn solve_n<I: AeIndex, const N: usize>(
     t: &Tables<I>,
     cube: Cube,
@@ -1681,8 +1769,16 @@ fn solve_n<I: AeIndex, const N: usize>(
     limits: &Limits,
     report: Report,
     watch: &Watch,
+    prior: Option<(Instant, Found)>,
 ) -> Outcome {
-    let start = Instant::now();
+    let (start, prior) = match prior {
+        Some((s, f)) => (s, Some(f)),
+        None => (Instant::now(), None),
+    };
+    let prior_lower = prior.as_ref().map(|f| f.lower);
+    let prior_best = (prior.as_ref())
+        .and_then(|f| f.solution.as_ref())
+        .map_or(usize::MAX, Vec::len);
     let own_stop = AtomicBool::new(false);
     let nothing = || Outcome {
         solution: None,
@@ -1759,17 +1855,17 @@ fn solve_n<I: AeIndex, const N: usize>(
         limits: limits.clone(),
         report,
         start,
-        best_len: AtomicUsize::new(usize::MAX),
-        prune_len: AtomicUsize::new(usize::MAX),
-        count: AtomicU64::new(0),
+        best_len: AtomicUsize::new(prior_best),
+        prune_len: AtomicUsize::new(prior_best),
+        count: AtomicU64::new(prior.as_ref().map_or(0, |f| f.solutions)),
         proof_len: AtomicUsize::new(0),
         proven: AtomicBool::new(false),
-        nodes: AtomicU64::new(0),
+        nodes: AtomicU64::new(prior.as_ref().map_or(0, |f| f.nodes)),
         nodes_both: AtomicU64::new(0),
         leaves: [AtomicU64::new(0), AtomicU64::new(0)],
         stop: watch.stop.unwrap_or(&own_stop),
         watch: *watch,
-        best: Mutex::new((None, vec![])),
+        best: Mutex::new(prior.map_or((None, vec![]), |f| (f.solution, f.events))),
         mb: swap_moves::<N>(),
         mv: [std::array::from_fn(|m| m), swap_moves::<N>()],
         cb_max: (t.cb.tab.hist.len() - 1) as u8,
@@ -1838,7 +1934,7 @@ fn solve_n<I: AeIndex, const N: usize>(
     };
     // (every solution has at least `lo` moves: its phase-1 part on side A does, unless it is
     // empty, and then `lo` is 0)
-    say_lower(lo);
+    say_lower(lo.max(prior_lower.unwrap_or(0)));
     let ext_lower = || watch.lower.map_or(0, |l| l.load(Ordering::Relaxed));
     loop {
         // Optimality is proven one iteration before depth reaches the best length. The
@@ -1909,6 +2005,7 @@ fn solve_n<I: AeIndex, const N: usize>(
             let known = limits
                 .lower_bound
                 .into_iter()
+                .chain(prior_lower)
                 .chain((ext > lower).then_some(ext))
                 .max()
                 .filter(|_| target_gap > 0);

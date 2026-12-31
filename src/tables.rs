@@ -190,6 +190,11 @@ pub trait AeIndex: Send + Sync + 'static {
     fn bound(&self, _f: &FastTables, _x: &Fc, _ae: &Table2) -> Option<u8> {
         None
     }
+    /// The index itself, if it is an [`AeSym`] (the search through `S`, [`crate::halfway`],
+    /// works on its reduced states).
+    fn sym(&self) -> Option<&AeSym> {
+        None
+    }
     /// The table in the metric of `moves`.
     fn build(&self, moves: MoveSet, verbose: bool) -> Table2
     where
@@ -310,6 +315,9 @@ impl AeSym {
 }
 
 impl AeIndex for AeSym {
+    fn sym(&self) -> Option<&AeSym> {
+        Some(self)
+    }
     fn size(&self) -> usize {
         self.cls.rep.len() * if self.chiral { N_ECOSET } else { N_MSET }
     }
@@ -1024,6 +1032,9 @@ pub struct Tables<I: AeIndex> {
     /// distances to solved on the joint table's index (large and huge tiers, face turns): a
     /// bound for optimal mode (see `search.rs`), read when first needed
     pub cbs: Option<std::sync::Arc<crate::cbe::LazyCbs>>,
+    /// the tables of the search through the halfway set, which then runs first
+    /// ([`Tables::load_halfway`])
+    pub halfway: Option<crate::halfway::tables::Halfway>,
 }
 
 pub fn table_dir(dir: Option<&Path>) -> PathBuf {
@@ -1156,6 +1167,7 @@ impl<I: AeIndex> Tables<I> {
             p2: Phase2::new(),
             cbe: None,
             cbs: None,
+            halfway: None,
         }
     }
 
@@ -1302,9 +1314,60 @@ impl<I: AeIndex> Tables<I> {
             p2: Phase2::new(),
             cbe,
             cbs,
+            halfway: None,
         };
         t.check_walks(&ae_path, &cb_path)?;
         Ok(t)
+    }
+
+    /// Load the tables of the search through the halfway set ([`crate::halfway`]) from `dir`
+    /// (generating them if needed), which makes [`crate::search::solve`] use it. Does nothing
+    /// for a tier or move set it does not work with ([`Self::halfway_fits`]).
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be read or written, or holds something else.
+    pub fn load_halfway(&mut self, dir: &Path, verbose: bool) -> std::io::Result<()> {
+        use crate::halfway::tables::{Halfway, FILE, WORDS};
+        let (true, Some(ix)) = (self.halfway_fits(), self.ae_ix.sym()) else {
+            return Ok(());
+        };
+        let path = dir.join(FILE);
+        let h = match Halfway::load(&path, ix) {
+            Ok(h) => {
+                if verbose {
+                    eprintln!(
+                        "loaded {} ({:.1} MB)",
+                        path.display(),
+                        h.bytes() as f64 / 1e6
+                    );
+                }
+                h
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::preflight::check_plan(&[crate::preflight::Planned {
+                    path: path.clone(),
+                    bytes: WORDS * 8,
+                    // (the arrays before they are packed, and the lists they are sorted from)
+                    working_set: WORDS * 16,
+                }])?;
+                if verbose {
+                    eprintln!("generating {} ...", path.display());
+                }
+                let h = Halfway::build(ix, &self.ae, verbose);
+                h.save(&path)?;
+                h
+            }
+            Err(e) => return Err(e),
+        };
+        self.halfway = Some(h);
+        Ok(())
+    }
+
+    /// Whether the search through the halfway set works with this tier and move set: face
+    /// turns, and an A-centre/edge table reduced by the 288 symmetries (small, medium, large).
+    pub fn halfway_fits(&self) -> bool {
+        !self.moves.slice && self.ae_ix.sym().is_some()
     }
 
     /// A table file that passes its checksum may still have been made for another layout (an

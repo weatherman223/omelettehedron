@@ -41,7 +41,9 @@ A fast two-phase solver for the face-turning octahedron (FTO), written in Rust, 
 * **Phase 2** finishes with those faces only. Its 933,120 positions are fully tabulated, so it
   is an O(length) lookup, and its solutions are optimal even among all face-turn solutions.
 
-Phase 1 is an IDA* search guided by pruning tables. See [docs/PHASES.md](docs/PHASES.md)
+Phase 1 is an IDA* search guided by pruning tables. With the medium and large tiers, a search
+through a larger halfway set runs first and finds short solutions several times sooner; see
+[docs/HALFWAY.md](docs/HALFWAY.md). See [docs/PHASES.md](docs/PHASES.md)
 for why this split was chosen and how it compares with alternatives (and
 [docs/CHEN.md](docs/CHEN.md) for Chen Shuang's block split, which we measured and set aside),
 [docs/RESULTS.md](docs/RESULTS.md) for measured speed and solution lengths, and
@@ -499,6 +501,14 @@ Generation needs about the memory of the tier, plus 7 GB while the distance-to-s
 made (peak 18.3 GB for `large`; `huge` 29.4 GB without that table, not measured with it); on
 one core it takes ~5 s for `tiny`, ~30 s for `small` and ~3 min for `medium`. Writing the 30 GB
 of `huge` to disk is a large part of its time.
+
+**The halfway tables.** The medium and large tiers also use `halfway.prun` (467 MB, made in 16 s
+on 4 cores), for a search that finds short solutions several times sooner
+([docs/HALFWAY.md](docs/HALFWAY.md)). It is generated like the other tables; if the tier was
+chosen automatically and the file is not there, the solver says so and works without it.
+`--halfway on` uses it with the small tier too, `--halfway off` never. It works with face turns only,
+and not with `--fixed-orientation` or `-n`. On 4 threads, medium with it (1.5 GB) averages 21.6
+moves after 3 s, against 21.9 for large without it (11.6 GB).
 
 The `tiny` tier (`src/light.rs`; the demo's Light) replaces the small tier's 129 MB
 A-centre/edge table by two smaller ones: the A-centres x the places of the edges of two of the

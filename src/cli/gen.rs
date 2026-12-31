@@ -66,7 +66,7 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
     let quiet = a.run.quiet;
     let p = pool(a.run.threads)?;
     p.install(|| {
-        with_two_phase!(&a.tables, a.tier, quiet, |t| {
+        with_two_phase!(&a.tables, a.tier, true, quiet, |t| {
             if !quiet {
                 eprintln!(
                     "tier {}, moves {}: AE {:.1} MB, CB {:.1} MB; phase-2 depths {:?}",
@@ -81,6 +81,14 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
                 if let Some(cbe) = &t.cbe {
                     eprintln!("CBE depth histogram {:?}", cbe.hist);
                 }
+            }
+            if let (Some(h), false) = (&t.halfway, quiet) {
+                eprintln!(
+                    "halfway: {:.1} MB; detours by length {:?}, positions by distance {:?}",
+                    h.bytes() as f64 / 1e6,
+                    h.detour_counts(),
+                    h.near_counts()
+                );
             }
             // (read it now: `gen` checks every table of the tier)
             if let (Some(lazy), Some(cbe)) = (&t.cbs, &t.cbe) {

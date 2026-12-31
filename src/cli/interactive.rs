@@ -396,7 +396,7 @@ fn two_phase(a: &TwoPhaseArgs) -> Result<(), Error> {
     let dir = table_dir(a.tables.tables.as_deref());
     let tier = two_phase_tier(a.tier, &dir, moves, "--tier", quiet)?;
     let d = detail(&a.output);
-    with_two_phase!(&a.tables, tier, quiet, |t| {
+    with_two_phase!(&a.tables, tier, a.tier.is_some(), quiet, |t| {
         let solve = |job: &Job, limits: &tp::Limits, text: &Text, tracker: &Tracker| {
             solve::two_phase_one(&t, job, limits, None, d, text, tracker);
             Ok(())
@@ -450,7 +450,7 @@ fn both(a: &CombinedArgs) -> Result<(), Error> {
     let plan = a.setup.plan(quiet, a.output.verbose)?;
     let pools = (pool(Some(plan.tp_threads))?, pool(Some(plan.opt_threads))?);
     let d = detail(&a.output);
-    with_two_phase!(tables, plan.tier, quiet, |t| {
+    with_two_phase!(tables, plan.tier, plan.tier_given, quiet, |t| {
         let ot = optimal_tables(tables, plan.opt_tier, quiet)?;
         with_bounds!(&ot, |b| {
             let both = Both {
