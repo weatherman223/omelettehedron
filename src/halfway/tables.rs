@@ -18,8 +18,8 @@ use std::path::Path;
 /// File name.
 pub const FILE: &str = "halfway.prun";
 /// Words of 8 bytes in the file: the same for every build of this layout.
-pub const WORDS: u64 = 58_334_134;
-const MAGIC: [u8; 8] = *b"FTOHALF1";
+pub const WORDS: u64 = 58_334_838;
+const MAGIC: [u8; 8] = *b"FTOHALF2";
 
 /// Consecutive indices of the A-centre/edge table that share a bucket, as a power of two.
 const BUCKET: u32 = 9;
@@ -36,7 +36,8 @@ const CLOSER_ITEMS: usize = 3;
 const CLOSER_CODES: usize = 4;
 const HALVES: usize = 5;
 const DETOURS: usize = 6;
-const NEAR: usize = 7;
+const PAIRS: usize = 7;
+const NEAR: usize = 8;
 const SECTIONS: usize = NEAR + JMAX + 1;
 /// Header numbers before the section lengths: `TL`, `JMAX`.
 const HEAD: usize = 2;
@@ -188,12 +189,23 @@ impl Steps {
         }
     }
 
-    /// The 16 neighbours of the state with chiral index `i`, with the turn that leads to each.
-    fn neighbours(&self, i: u32) -> impl Iterator<Item = (usize, State)> + '_ {
+    /// The neighbours of the state with chiral index `i` whose indices can lie in `range`, with
+    /// the turn that leads to each.
+    fn neighbours(
+        &self,
+        i: u32,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (usize, State)> + '_ {
         let f = fast();
         let x = Self::state(i);
         let fl = self.flips(f, &x.e, x.class);
-        (0..N_TURNS).map(move |m| (m, self.child(f, (&x.e, x.class, x.bits), fl, m)))
+        // (the indices of a class are consecutive, so most others need not be made)
+        (0..N_TURNS)
+            .filter(move |&m| {
+                let first = usize::from(self.class[usize::from(x.class)][m].0) * N_ECOSET;
+                first < range.end && first + N_ECOSET > range.start
+            })
+            .map(move |m| (m, self.child(f, (&x.e, x.class, x.bits), fl, m)))
     }
 }
 
@@ -324,6 +336,7 @@ impl Halfway {
         let levels = near_levels(q, &detours);
         let counts: Vec<u64> = levels.iter().map(|l| l.len() as u64).collect();
         say(format!("positions of S by distance {counts:?}"));
+        parts.push(u64::pack(&pair_patterns(q, &levels)));
         for j in 0..=JMAX {
             parts.push(u32::pack(&near_table(q, &levels[..=j])));
         }
@@ -392,6 +405,15 @@ impl Halfway {
             steps,
             targets: vec![],
         }
+    }
+
+    /// Whether `path` is a file of these tables from another version of them, which has to be made
+    /// again.
+    pub fn outdated(path: &Path) -> bool {
+        let mut magic = [0u8; 8];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok_and(|()| magic[..7] == MAGIC[..7] && magic != MAGIC)
     }
 
     /// Read the tables from `path`.
@@ -484,8 +506,10 @@ impl Halfway {
         }
     }
     pub(super) fn near(&self, j: usize) -> Near<'_> {
+        let j = j.min(JMAX);
         Near {
-            slots: self.u32s(NEAR + j.min(JMAX)),
+            slots: self.u32s(NEAR + j),
+            pairs: &self.words(PAIRS)[j * PATTERNS..(j + 1) * PATTERNS],
         }
     }
 
@@ -623,12 +647,278 @@ impl Closer<'_> {
     }
 }
 
+/// For every state exactly `TL + 2` moves from `S`, the turns that lead one move closer, as the
+/// number of a set of turns (0: no number, the children have to be made and looked up). There
+/// are 7.0e8 such states, too many to list their indices as [`Closer`] does. But the
+/// A-centre/edge table says which states they are, so the entries are in the order of the
+/// states whose distance is 1 mod 3 there, and a state's entry is found by counting. This needs
+/// the table with chirality (medium and large tiers).
+pub struct Further {
+    /// states counted before each block of `1 << BLOCK` indices
+    before: HugeBuf<u32>,
+    /// the entries, 8 to a word
+    sets: HugeBuf<u64>,
+    /// the numbered sets of turns, as bit masks
+    codes: [u16; 256],
+}
+
+/// Indices whose entries one line of the A-centre/edge table holds, as a power of two.
+const BLOCK: u32 = 8;
+
+/// File of [`Further`], its size (about) and its magic.
+pub const FURTHER_FILE: &str = "halfway10.prun";
+pub const FURTHER_BYTES: u64 = 770_000_000;
+const FURTHER_MAGIC: [u8; 8] = *b"FTOHALFT";
+
+/// The entries of a word of the A-centre/edge table that are 1, a bit each (the lower of the two).
+#[inline(always)]
+fn ones(w: u64) -> u64 {
+    w & !(w >> 1) & 0x5555_5555_5555_5555
+}
+
+impl Further {
+    /// Count the states before each block.
+    fn count(ae: &Table2) -> (HugeBuf<u32>, usize) {
+        let words = 1 << (BLOCK - 5);
+        let mut before = HugeBuf::<u32>::zeroed(ae.data.len().div_ceil(words) + 1);
+        before[1..]
+            .par_iter_mut()
+            .zip(ae.data.par_chunks(words))
+            .for_each(|(n, c)| *n = c.iter().map(|&w| ones(w).count_ones()).sum());
+        let mut sum = 0;
+        for n in before.iter_mut() {
+            sum += *n;
+            *n = sum;
+        }
+        (before, sum as usize)
+    }
+
+    #[inline(always)]
+    fn place(before: &[u32], ae: &[u64], i: u32) -> usize {
+        let (block, at) = ((i >> BLOCK) as usize, (i & ((1 << BLOCK) - 1)) as usize);
+        let line = &ae[block << (BLOCK - 5)..][..=at / 32];
+        let mut n = before[block];
+        for &w in &line[..at / 32] {
+            n += ones(w).count_ones();
+        }
+        n += (ones(line[at / 32]) & ((1 << (2 * (at % 32))) - 1)).count_ones();
+        n as usize
+    }
+
+    /// Make the table from [`Closer`]'s states.
+    pub fn build(h: &Halfway, ix: &AeSym, ae: &Table2, verbose: bool) -> Further {
+        use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+        let t0 = std::time::Instant::now();
+        let q = geo();
+        let (before, n) = Self::count(ae);
+        // the sets of turns as bit masks, a range of states at a time (memory): every state
+        // one move nearer marks the way back to it from its neighbours
+        let near = h.closer();
+        let blocks = before.len() - 1;
+        let step = blocks.div_ceil(PARTS / 2);
+        let mut sets = HugeBuf::<u64>::zeroed(n.div_ceil(8));
+        let mut codes = [0u16; 256];
+        let mut number = vec![0u8; 1 << 16];
+        let mut at = 0;
+        for lo in (0..blocks).step_by(step) {
+            let hi = (lo + step).min(blocks);
+            let (first, last) = (before[lo] as usize, before[hi] as usize);
+            let range = lo << BLOCK..hi << BLOCK;
+            let marks: Vec<AtomicU16> = (first..last)
+                .into_par_iter()
+                .map(|_| AtomicU16::new(0))
+                .collect();
+            // (not the length of `start`, which the file may pad)
+            let buckets = (ix.cls.rep.len() * N_ECOSET).div_ceil(1 << BUCKET);
+            (0..buckets.div_ceil(64)).into_par_iter().for_each(|b| {
+                let mut kids: Vec<(u32, u8)> = vec![];
+                for b in b * 64..((b + 1) * 64).min(buckets) {
+                    let items = near.start[b] as usize..near.start[b + 1] as usize;
+                    let mut prev = u32::MAX;
+                    for &x in &near.items[items] {
+                        let i = (b as u32) << BUCKET | u32::from(x) >> CODE;
+                        if i == prev {
+                            continue;
+                        }
+                        prev = i;
+                        for (m, y) in h.steps.neighbours(i, range.clone()) {
+                            let back = q.turn[y.t as usize & 31][m ^ 1];
+                            let mut add = |i: u32, m: u8| {
+                                if range.contains(&(i as usize)) {
+                                    prefetch_at(&ae.data, i as usize >> 5);
+                                    prefetch_at(&before, (i >> BLOCK) as usize);
+                                    kids.push((i, m));
+                                }
+                            };
+                            add(y.i, back);
+                            for (j, t) in equivalents(ix, y.i) {
+                                add(j, q.turn[t & 31][back as usize]);
+                            }
+                        }
+                    }
+                }
+                for k in kids.chunks(64) {
+                    let mut to = [(usize::MAX, 0u8); 64];
+                    for (t, &(i, m)) in to.iter_mut().zip(k) {
+                        if ae.get(i as usize) == 1 {
+                            *t = (Self::place(&before, &ae.data, i) - first, m);
+                            prefetch_at(&marks, t.0);
+                        }
+                    }
+                    for &(i, m) in to.iter().filter(|t| t.0 != usize::MAX) {
+                        marks[i].fetch_or(1 << m, Relaxed);
+                    }
+                }
+            });
+            if lo == 0 {
+                // number the most frequent sets
+                let mut count = vec![0u32; 1 << 16];
+                for m in &marks {
+                    count[m.load(Relaxed) as usize] += 1;
+                }
+                let mut by: Vec<u16> = (1..=u16::MAX)
+                    .filter(|&s| count[usize::from(s)] > 0)
+                    .collect();
+                by.sort_by_key(|&s| (std::cmp::Reverse(count[usize::from(s)]), s));
+                for (c, &s) in by.iter().take(255).enumerate() {
+                    codes[c + 1] = s;
+                    number[usize::from(s)] = (c + 1) as u8;
+                }
+            }
+            for m in &marks {
+                let c = number[usize::from(m.load(Relaxed))];
+                sets[at / 8] |= u64::from(c) << (8 * (at % 8));
+                at += 1;
+            }
+            if verbose {
+                eprintln!(
+                    "  halfway: turns closer from {} states {} moves from S, {:.1}s",
+                    last - first,
+                    TL + 2,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+        }
+        Further {
+            before,
+            sets,
+            codes,
+        }
+    }
+
+    /// Read the table from `path`.
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be read, or has the wrong format, size or checksum.
+    pub fn load(path: &Path, ae: &Table2) -> std::io::Result<Further> {
+        let (before, n) = Self::count(ae);
+        let (sets, head) = load_file(path, FURTHER_MAGIC, n, n.div_ceil(8))?;
+        let mut codes = [0u16; 256];
+        for (c, h) in codes.iter_mut().zip(head) {
+            *c = h as u16;
+        }
+        Ok(Further {
+            before,
+            sets,
+            codes,
+        })
+    }
+
+    /// Write the table to `path`.
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be written.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let head: Vec<u64> = self.codes.iter().map(|&c| u64::from(c)).collect();
+        let n = self.before.last().copied().unwrap_or(0) as usize;
+        save_file(path, FURTHER_MAGIC, n, &head, &self.sets)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.sets.len() * 8 + self.before.len() * 4
+    }
+
+    /// Check the entries of every `every`-th index against the A-centre/edge table: a state has
+    /// an entry exactly if it is `TL + 2` moves from `S` (or its set of turns has no number),
+    /// and the entry is the turns to the neighbours one move closer. Returns the numbers of states
+    /// with an entry and without a number.
+    ///
+    /// # Errors
+    ///
+    /// The index of the first state whose entry is wrong.
+    pub fn check(
+        &self,
+        h: &Halfway,
+        ix: &AeSym,
+        ae: &Table2,
+        every: usize,
+    ) -> Result<(u64, u64), u32> {
+        // distances mod 3 do not tell 10 moves from 1, 4, 7 or 13: walk down
+        let distance = |mut i: u32| {
+            let mut d = 0;
+            while !h.in_s(i) {
+                let want = (ae.get(i as usize) + 2) % 3;
+                let next = h.steps.neighbours(i, 0..usize::MAX).map(|(_, y)| y.i);
+                i = next.fold(i, |k, j| if ae.get(j as usize) == want { j } else { k });
+                d += 1;
+            }
+            d
+        };
+        let size = ix.cls.rep.len() * N_ECOSET;
+        (0..size.div_ceil(every))
+            .into_par_iter()
+            .filter(|&n| ae.get(n * every) == 1)
+            .map(|n| {
+                let i = (n * every) as u32;
+                let got = self.turns(self.find(ae, i));
+                let want = if distance(i) == TL + 2 {
+                    (h.steps.neighbours(i, 0..usize::MAX))
+                        .filter(|(_, y)| ae.get(y.i as usize) == 0)
+                        .fold(0u16, |s, (m, _)| s | 1 << m)
+                } else {
+                    0
+                };
+                match got {
+                    0 if want == 0 || !self.codes.contains(&want) => Ok((0, u64::from(want != 0))),
+                    g if g == want => Ok((1, 0)),
+                    _ => Err(i),
+                }
+            })
+            .try_reduce(|| (0, 0), |a, b| Ok((a.0 + b.0, a.1 + b.1)))
+    }
+
+    #[inline(always)]
+    pub(super) fn prefetch_count(&self, ae: &Table2, i: u32) {
+        prefetch_at(&self.before, (i >> BLOCK) as usize);
+        prefetch_at(&ae.data, i as usize >> 5);
+    }
+    /// The place of the entry of the state with index `i`, prefetched.
+    #[inline(always)]
+    pub(super) fn find(&self, ae: &Table2, i: u32) -> usize {
+        let at = Self::place(&self.before, &ae.data, i);
+        prefetch_at(&self.sets, at / 8);
+        at
+    }
+    /// The turns that lead closer, from a place of [`Self::find`] (0: not known).
+    #[inline(always)]
+    pub(super) fn turns(&self, at: usize) -> u16 {
+        self.codes[(self.sets[at / 8] >> (8 * (at % 8))) as usize & 255]
+    }
+}
+
 /// The positions of `S` within some distance of solved: a hash table of 28-bit tags with the
 /// distance (plus 1) in the low bits, in buckets of [`WAYS`].
 #[derive(Clone, Copy)]
 pub(super) struct Near<'a> {
     slots: &'a [u32],
+    /// the patterns of [`Geo::pairs`] of these positions, as a bit set
+    pairs: &'a [u64],
 }
+
+/// Words of a set of patterns of 12 bits.
+const PATTERNS: usize = 64;
 
 /// The tag of hash `h`, and its bucket among `buckets` (from other bits).
 #[inline(always)]
@@ -641,6 +931,15 @@ fn near_bucket(h: u64, buckets: usize) -> usize {
 }
 
 impl Near<'_> {
+    /// Whether any of the positions has the pattern `m` of matching corners and centres. Nearly
+    /// every other position of `S` fails this, before its edges are needed.
+    #[inline(always)]
+    pub fn has_pairs(&self, m: u16) -> bool {
+        // (the indices are in bounds: 12 bits)
+        let m = usize::from(m);
+        self.pairs[(m >> 6) & (PATTERNS - 1)] >> (m & 63) & 1 != 0
+    }
+
     #[inline(always)]
     pub fn prefetch(&self, h: u64) {
         prefetch_at(self.slots, near_bucket(h, self.slots.len() / WAYS) * WAYS);
@@ -670,6 +969,21 @@ impl Near<'_> {
             at += WAYS;
         }
     }
+}
+
+/// For each distance `0..=JMAX`, the patterns of [`Geo::pairs`] of the positions up to it.
+fn pair_patterns(q: &Geo, levels: &[Vec<u64>]) -> Vec<u64> {
+    let mut set = vec![0u64; PATTERNS];
+    let mut all = vec![];
+    for l in levels {
+        for &k in l {
+            let x = q.unpack(k);
+            let m = usize::from(q.pairs(&x.b, &x.c));
+            set[m >> 6] |= 1 << (m & 63);
+        }
+        all.extend_from_slice(&set);
+    }
+    all
 }
 
 /// Buckets beyond the needed ones: a full bucket spills into the next, and these take the last
@@ -850,7 +1164,7 @@ fn closer(
             .par_iter()
             .flat_map_iter(|&i| {
                 steps
-                    .neighbours(i)
+                    .neighbours(i, 0..usize::MAX)
                     .map(|(_, y)| y.i)
                     .filter(|&j| further(j, d, &prev, &cur))
                     .flat_map(|j| equivalents(ix, j).map(|x| x.0).chain([j]))
@@ -877,14 +1191,8 @@ fn closer(
                 let range = &range;
                 let near = (&prev, &cur);
                 steps
-                    .neighbours(i)
-                    .filter(move |(_, y)| {
-                        // (all indices of a state are in one class, not always in one range)
-                        let class = y.i as usize / N_ECOSET * N_ECOSET;
-                        class < range.end
-                            && class + N_ECOSET > range.start
-                            && further(y.i, TL, near.0, near.1)
-                    })
+                    .neighbours(i, range.clone())
+                    .filter(move |(_, y)| further(y.i, TL, near.0, near.1))
                     .flat_map(move |(m, y)| {
                         let m = q.turn[y.t as usize & 31][m ^ 1];
                         equivalents(ix, y.i)

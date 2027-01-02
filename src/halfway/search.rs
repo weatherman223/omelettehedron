@@ -16,12 +16,10 @@
 //! position close to `S`), the rest of the proof is left to the two-phase search, which starts
 //! with the best solution and the lower bound found here.
 //!
-//! The joint tables of the large tier prune the last iterations of a proof better than anything
-//! here, so with that tier the two-phase search does them ([`TwoPhase::hand_over`]), and all of a
-//! proof that is not asked for better solutions on the way.
-//!
-//! With one or two moves left after the arrival, most nodes can be dropped: their distance to
-//! `S` of the other class is a lower bound for the moves to solved ([`Node::twin`]).
+//! With one move left after the arrival, most nodes can be dropped: their distance to `S` of the
+//! other class is a lower bound for the moves to solved ([`Node::twin`]). When only a proof is
+//! asked for, lengths are excluded one by one ([`TwoPhase::passes`]), so that the last iteration
+//! is always of this kind.
 
 use super::geo::*;
 use super::tables::*;
@@ -44,9 +42,9 @@ use std::time::{Duration, Instant};
 const CHUNK: usize = 16;
 const BATCH: usize = 64;
 
-/// The other side's distance is used with at most this many moves after the arrival: with 3 it
-/// would drop only 15% of the nodes at the tables of words, which is less than it costs.
-const TWIN_MAX: usize = 2;
+/// The other side's distance is used with at most this many moves after the arrival. With 1 it
+/// halves the time of an iteration; with 2 it would save nothing.
+const TWIN_MAX: usize = 1;
 
 /// Iterations below this one run on the calling thread (they take less than about a
 /// millisecond).
@@ -57,6 +55,10 @@ const PARALLEL_FROM: usize = 13;
 /// larger near sets, which do not fit in the cache.
 const NEAR_MISS: usize = 2;
 const NEAR_MISS_FROM: usize = 15;
+
+/// Passes ([`TwoPhase::passes`]) start when this many iterations are complete (the first ones
+/// take no time).
+const PASS_FROM: usize = 13;
 
 /// Moves split off as tasks.
 const SPLIT: usize = 3;
@@ -85,8 +87,19 @@ struct Node {
     last: u8,
     /// distance to `S` (a lower bound if the table has no chirality)
     h: u8,
-    /// distance to the other side's `S`; kept up only while it is used
+    /// distance to the other side's `S`, and the state there in reduced form; kept up only while
+    /// they are used
     twin: u8,
+    other: Reduced,
+}
+
+/// An A-centre/edge state in reduced form, as it looks through the reposition `t`.
+#[derive(Clone, Copy)]
+struct Reduced {
+    e: V,
+    class: u16,
+    bits: u8,
+    t: u8,
 }
 
 /// An evaluated child, before it is known to be a node.
@@ -104,9 +117,9 @@ struct Buf {
     kids: Vec<Kid>,
     /// nodes with `TL + 1` moves left that are closer to `S`
     close: Vec<Node>,
-    /// words to try (node, word) and the hashes of their arrivals
+    /// words to try (node, word), and those whose arrivals may be near, with their hashes
     words: Vec<(u32, u32)>,
-    hashes: Vec<u64>,
+    hashes: Vec<(u32, u32, u64)>,
     twins: Vec<u32>,
 }
 
@@ -130,6 +143,9 @@ struct Engine<'a> {
     s: &'static Syms,
     tails: Tails<'a>,
     closer: Closer<'a>,
+    further: Option<&'a Further>,
+    /// each turn as the other side sees it
+    other_turn: [u8; N_TURNS],
 }
 
 /// What the inner loops ask for: arrivals after `k` moves, checked against `near` (`None`: all
@@ -146,7 +162,12 @@ struct Goal<'a> {
 const FAR: usize = usize::MAX;
 
 impl<'a> Engine<'a> {
-    fn new(hw: &'a Halfway, ix: &'a AeSym, ae: &'a Table2) -> Engine<'a> {
+    fn new(
+        hw: &'a Halfway,
+        further: Option<&'a Further>,
+        ix: &'a AeSym,
+        ae: &'a Table2,
+    ) -> Engine<'a> {
         Engine {
             hw,
             ix,
@@ -156,6 +177,8 @@ impl<'a> Engine<'a> {
             s: syms(),
             tails: hw.tails(),
             closer: hw.closer(),
+            further,
+            other_turn: turn_map(&SWAP_AB),
         }
     }
 
@@ -173,6 +196,15 @@ impl<'a> Engine<'a> {
             last: 16,
             h,
             twin,
+            other: {
+                let s = Steps::reduce(self.q, self.ix, &self.q.twin_ae(&x.r));
+                Reduced {
+                    e: s.e,
+                    class: s.class,
+                    bits: s.bits,
+                    t: s.t,
+                }
+            },
         }
     }
 
@@ -193,6 +225,7 @@ impl<'a> Engine<'a> {
             last: self.q.turn[k.s.t as usize & 31][k.m as usize & 15],
             h,
             twin: p.twin,
+            other: p.other,
         }
     }
 
@@ -264,14 +297,67 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// [`Self::step_closer`] for nodes `TL + 2` moves from `S`.
+    fn step_further(&self, fu: &Further, ps: &[Node], close: &mut Vec<Node>, out: &mut Vec<Node>) {
+        let (f, st) = (self.f, &self.hw.steps);
+        for p in ps {
+            fu.prefetch_count(self.ae, p.i);
+        }
+        let mut at = [0usize; BATCH];
+        for ps in ps.chunks(BATCH) {
+            for (a, p) in at.iter_mut().zip(ps) {
+                if p.h as usize == TL + 2 {
+                    *a = fu.find(self.ae, p.i);
+                }
+            }
+            for (&a, p) in at.iter().zip(ps) {
+                let ms = if p.h as usize == TL + 2 {
+                    fu.turns(a)
+                } else {
+                    0
+                };
+                if ms == 0 {
+                    close.push(*p);
+                    continue;
+                }
+                let mut ms = ms & ALLOWED[p.last as usize & 31];
+                if ms == 0 {
+                    continue;
+                }
+                let fl = st.flips(f, &p.e, p.class);
+                while ms != 0 {
+                    let m = ms.trailing_zeros() as usize;
+                    ms &= ms - 1;
+                    let k = Kid {
+                        s: st.child(f, (&p.e, p.class, p.bits), fl, m),
+                        parent: 0,
+                        m: m as u8,
+                    };
+                    out.push(self.node(p, &k, TL as u8 + 1));
+                }
+            }
+        }
+    }
+
     /// Update the other side's distances of the nodes `ns[from..]` from their parents', and drop
     /// the nodes where it is more than `lim`.
     fn twins(&self, ns: &mut Vec<Node>, from: usize, lim: usize, idx: &mut Vec<u32>) {
+        let (f, st) = (self.f, &self.hw.steps);
         idx.clear();
-        for n in &ns[from..] {
-            let i = Steps::reduce(self.q, self.ix, &self.q.twin_ae(&n.r)).i;
-            prefetch_at(&self.ae.data, ae_slot(self.ix, i) >> 5);
-            idx.push(i);
+        for n in &mut ns[from..] {
+            // the last turn, as the other side's reduced form sees it
+            let m = self.other_turn[(n.path >> (4 * (n.len.wrapping_sub(1) & 15))) as usize & 15];
+            let o = n.other;
+            let m = self.q.turn[o.t as usize & 31][m as usize & 15] as usize;
+            let s = st.child(f, (&o.e, o.class, o.bits), st.flips(f, &o.e, o.class), m);
+            n.other = Reduced {
+                e: s.e,
+                class: s.class,
+                bits: s.bits,
+                t: self.s.mul[s.t as usize % N_GEO][o.t as usize % N_GEO],
+            };
+            prefetch_at(&self.ae.data, ae_slot(self.ix, s.i) >> 5);
+            idx.push(s.i);
         }
         let mut k = from;
         for (j, &i) in idx.iter().enumerate() {
@@ -324,20 +410,27 @@ impl<'a> Engine<'a> {
             }
             w.nodes += ns.len() as u64;
             w.arrivals += buf.words.len() as u64;
+            let Some(near) = &near else {
+                for &(i, it) in &buf.words {
+                    hit(&ns[i as usize], Some(it), FAR);
+                }
+                continue;
+            };
             buf.hashes.clear();
             for &(i, it) in &buf.words {
-                let y = xs[i as usize % BATCH]
-                    .gather(&half[it as usize & 0xffff])
-                    .gather(&half[it as usize >> 16]);
-                let h = self.q.hash(&y);
-                if let Some(near) = &near {
+                let x = &xs[i as usize % BATCH];
+                let (u, v) = (&half[it as usize & 0xffff], &half[it as usize >> 16]);
+                let b = shuffle(&shuffle(&x.b, &u.b), &v.b);
+                let c = shuffle(&shuffle(&x.c, &u.c), &v.c);
+                if near.has_pairs(self.q.pairs(&b, &c)) {
+                    let e = shuffle(&shuffle(&x.e, &u.e), &v.e);
+                    let h = self.q.hash(&Bce { b, c, e });
                     near.prefetch(h);
+                    buf.hashes.push((i, it, h));
                 }
-                buf.hashes.push(h);
             }
-            for (&(i, it), &h) in buf.words.iter().zip(&buf.hashes) {
-                let d = near.as_ref().map_or(Some(FAR), |near| near.get(h));
-                if let Some(d) = d {
+            for &(i, it, h) in &buf.hashes {
+                if let Some(d) = near.get(h) {
                     hit(&ns[i as usize], Some(it), d);
                 }
             }
@@ -373,9 +466,10 @@ impl<'a> Engine<'a> {
             return;
         }
         let left = rem - 1;
-        let by_table = rem == TL + 1;
+        let further = self.further.filter(|_| rem == TL + 2);
+        let by_table = rem == TL + 1 || further.is_some();
         // the next level is looked up many nodes at a time: collect as many
-        let collect = left == TL || left == TL + 1;
+        let collect = left <= TL + 1 || (left == TL + 2 && self.further.is_some());
         let mut next = std::mem::take(&mut buf.level[rem]);
         next.clear();
         for ps in ns.chunks(if by_table { BATCH } else { CHUNK }) {
@@ -383,7 +477,10 @@ impl<'a> Engine<'a> {
             if by_table {
                 let mut close = std::mem::take(&mut buf.close);
                 close.clear();
-                self.step_closer(ps, &mut close, &mut next);
+                match further {
+                    Some(fu) => self.step_further(fu, ps, &mut close, &mut next),
+                    None => self.step_closer(ps, &mut close, &mut next),
+                }
                 w.nodes += (ps.len() - close.len()) as u64;
                 for ps in close.chunks(CHUNK) {
                     w.nodes += self.expand(ps, left, &mut buf.kids, &mut next);
@@ -588,13 +685,15 @@ impl Run<'_, '_> {
         out
     }
 
-    /// Iteration `k` over `tasks`; `next` counts the tasks started. Returns how promising each
+    /// Iteration `k` over `tasks`, for arrivals at most `cap` moves from solved; `next` counts the
+    /// tasks started. Returns how promising each
     /// task turned out: the weights of its arrivals within reach of the near set.
     fn iterate(
         &self,
         tasks: &[(usize, Node)],
         next: &AtomicUsize,
         k: usize,
+        cap: usize,
         threads: usize,
     ) -> Vec<AtomicU32> {
         let promise: Vec<AtomicU32> = tasks.iter().map(|_| AtomicU32::new(0)).collect();
@@ -613,7 +712,7 @@ impl Run<'_, '_> {
                 // as well, for `promise`: all of them while that costs nothing
                 let beyond = if k < NEAR_MISS_FROM { JMAX } else { NEAR_MISS };
                 // moves that may remain after the arrival to beat the best solution
-                let left = || self.best.load(Relaxed).saturating_sub(k + 1);
+                let left = || self.best.load(Relaxed).saturating_sub(k + 1).min(cap);
                 let slack = left();
                 let goal = || {
                     if self.stopped() || left() == 0 {
@@ -695,12 +794,12 @@ impl Run<'_, '_> {
         Some(out)
     }
 
-    /// Make sure that no solution shorter than the best goes through an arrival after `k` moves
-    /// that is not in the near set, by searching from each of them (which may find one).
-    /// `false` if there are too many or they need too long a search; nothing is claimed after
-    /// a stop.
-    fn resolve(&self, roots: &[Node; 2], k: usize, cube: &Cube, rest: &Rest) -> bool {
-        let left = |best: usize| best.saturating_sub(k + 1);
+    /// Make sure that no solution of at most `upto` moves, if shorter than the best, goes through
+    /// an arrival after `k` moves that is not in the near set, by searching from each of them
+    /// (which may find one). `false` if there are too many or they need too long a search; nothing
+    /// is claimed after a stop.
+    fn resolve(&self, roots: &[Node; 2], k: usize, upto: usize, cube: &Cube, rest: &Rest) -> bool {
+        let left = |best: usize| upto.min(best - 1).saturating_sub(k);
         if left(self.best.load(Relaxed)) > RESOLVE_MOVES {
             return false;
         }
@@ -790,8 +889,8 @@ type Rest<'a> = dyn Fn(Cube, Frame, usize) -> Option<Vec<PhysMove>> + 'a;
 /// The two-phase search, for what it does better or alone.
 pub struct TwoPhase<'a> {
     pub rest: &'a Rest<'a>,
-    /// leave the iterations with at most [`TWIN_MAX`] moves left after the arrival to it
-    pub hand_over: bool,
+    /// only a proof is asked for: exclude one length after the other
+    pub passes: bool,
 }
 
 /// Solve `cube` (in physical frame `frame`) through `S`, as `crate::search::solve_watched` with
@@ -799,6 +898,7 @@ pub struct TwoPhase<'a> {
 /// of the two sides.
 pub fn solve(
     hw: &Halfway,
+    further: Option<&Further>,
     ix: &AeSym,
     ae: &Table2,
     cube: &Cube,
@@ -815,7 +915,7 @@ pub fn solve(
     let twin = cube.conjugate(&SWAP_AB).unwrap_or(*cube);
     let back = turn_map(&transpose(&SWAP_AB));
     let run = Run {
-        en: Engine::new(hw, ix, ae),
+        en: Engine::new(hw, further, ix, ae),
         roots: [Geo::of_cube(cube), Geo::of_cube(&twin)],
         side_turns: [std::array::from_fn(|m| m as u8), back],
         frame,
@@ -887,15 +987,52 @@ fn drive(run: &Run, cube: &Cube, h: [u8; 2], two_phase: &TwoPhase) -> (End, usiz
     }
     let threads = rayon::current_num_threads();
     let sy = symmetries(cube);
-    // iterations whose arrivals beyond the near set are not dealt with yet
-    let mut open: Vec<usize> = vec![];
+    // iterations with arrivals, and the length up to which solutions through them are found
+    let mut open: Vec<(usize, usize)> = vec![];
     let mut prev_dt = None;
     // How promising each task (side, path) was in the iterations so far. A subtree with solutions
     // that are only a little too long is a good place to look for a shorter one: the mean best
     // length after 3 s on one thread fell from 21.85 to 21.68 moves (40 random positions).
     let mut promise: HashMap<(usize, u64), f32> = HashMap::new();
-    for k in first.. {
+    // The iterations complete for all distances of the arrivals from solved, and for 1 alone: all
+    // below these numbers.
+    let (mut full, mut one) = (first, first);
+    loop {
+        // all solutions of at most this many moves are found (but for the open arrivals)
+        let excluded = one.min(full + 1);
         let best = run.best.load(Relaxed);
+        // The next iteration. Every one in full gives the best solutions early. For a proof
+        // alone, the lengths are excluded one by one instead: for length `t`, iteration `t - 1`
+        // needs only arrivals 1 move from solved, which takes half the time.
+        let t = excluded + 1;
+        let passes = two_phase.passes && full >= PASS_FROM;
+        let (k, cap) = if !passes || full + 1 < t {
+            (full, usize::MAX)
+        } else {
+            (one, 1)
+        };
+        // Before the iterations that are most of a proof: deal with the early arrivals that the
+        // near set does not decide.
+        let upto = if passes {
+            t.min(best - 1)
+        } else if best <= k + 1 + TWIN_MAX + 1 {
+            best - 1
+        } else {
+            0
+        };
+        for (j, decided) in open.iter_mut().filter(|x| x.1 < upto) {
+            if !run.resolve(&roots, *j, upto, cube, two_phase.rest) {
+                return (End::Open, lower);
+            }
+            if run.stopped() {
+                return (ended(run), lower);
+            }
+            *decided = upto;
+        }
+        let decided = open.iter().map(|x| x.1).min().unwrap_or(usize::MAX);
+        lower = lower.max(excluded.min(decided) + 1);
+        let best = run.best.load(Relaxed);
+        say(lower.min(best));
         // no solution has fewer moves than these
         let known = limits
             .lower_bound
@@ -904,29 +1041,6 @@ fn drive(run: &Run, cube: &Cube, h: [u8; 2], two_phase: &TwoPhase) -> (End, usiz
             .fold(lower, usize::max);
         if best <= known {
             return (End::Optimal, lower);
-        }
-        // Before the last iterations, which are most of a proof: deal with the early arrivals
-        // that the near set does not decide.
-        if best <= k + 1 + TWIN_MAX + 1 {
-            while let Some(&j) = open.first() {
-                if run.best.load(Relaxed) > j + 1 + JMAX
-                    && !run.resolve(&roots, j, cube, two_phase.rest)
-                {
-                    return (End::Open, lower);
-                }
-                if run.stopped() {
-                    return (ended(run), lower);
-                }
-                open.remove(0);
-            }
-        }
-        let best = run.best.load(Relaxed);
-        if best <= k + 1 {
-            // (all solutions of at most `k` moves are found, and `open` is empty)
-            return (End::Optimal, lower);
-        }
-        if two_phase.hand_over && best <= k + 1 + TWIN_MAX {
-            return (End::Open, lower);
         }
         run.proof_len.store(known, Relaxed);
         let t0 = run.start.elapsed().as_secs_f64();
@@ -948,7 +1062,7 @@ fn drive(run: &Run, cube: &Cube, h: [u8; 2], two_phase: &TwoPhase) -> (End, usiz
         };
         with_heartbeat(watch.progress, prev_dt, beat, || {
             let threads = if k < PARALLEL_FROM { 1 } else { threads };
-            let p = run.iterate(&tasks_k, &next, k, threads);
+            let p = run.iterate(&tasks_k, &next, k, cap, threads);
             for (t, p) in tasks_k.iter().zip(p) {
                 let p = f32::from_bits(p.into_inner());
                 if p > 0.0 {
@@ -962,19 +1076,20 @@ fn drive(run: &Run, cube: &Cube, h: [u8; 2], two_phase: &TwoPhase) -> (End, usiz
         let arrivals = run.arrivals.load(Relaxed) - before.1;
         let complete = !run.stop.load(Relaxed);
         if complete {
-            if arrivals > 0 {
-                open.push(k);
+            one = one.max(k + 1);
+            if cap > 1 {
+                full = k + 1;
+                if arrivals > 0 {
+                    open.push((k, k + JMAX));
+                }
             }
-            // (the arrivals of iteration `j` are decided up to `j + JMAX` moves)
-            let decided = open.first().map_or(usize::MAX, |&j| j + JMAX);
-            lower = lower.max((k + 1).min(decided) + 1);
         }
         let best = run.best.load(Relaxed);
-        say(lower.min(best));
         let line = || {
             format!(
-                "arrivals after {k} moves {} in {dt:.3} s: {:.3e} arrivals, {:.3e} nodes ({}, {}); \
-                 best {}, lower bound {}",
+                "arrivals after {k} moves{} {} in {dt:.3} s: {:.3e} arrivals, {:.3e} nodes ({}, {}); \
+                 best {}, lower bound {} before",
+                if cap > 1 { "" } else { ", 1 from solved," },
                 if complete { "done" } else { "stopped" },
                 arrivals as f64,
                 nodes as f64,
@@ -998,7 +1113,6 @@ fn drive(run: &Run, cube: &Cube, h: [u8; 2], two_phase: &TwoPhase) -> (End, usiz
             return (ended(run), lower);
         }
     }
-    (End::Open, lower)
 }
 
 /// How a search ended that was told to stop.

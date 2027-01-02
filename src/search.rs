@@ -1716,13 +1716,7 @@ fn through_halfway<I: AeIndex>(
         && limits.max_depth.is_none()
         && limits.orientation.is_none()
         && !t.moves.slice;
-    // With the joint tables of the large tier, proofs alone are faster without it: ten 19-move
-    // scrambles on 4 threads 109.5 s, against 141.7 s with its solutions first and 136.5 s with the
-    // two taking turns. (With the medium tier: 40 17-move scrambles on one thread 8.1 s against
-    // 13.1 s, the ten 19-move ones 148.6 s against 136.0 s, with solutions on the way.)
-    let proof = limits.is_optimal() && !limits.improve && !watch.improve;
-    let off = full_proof() || std::env::var("FTO_HALFWAY").is_ok_and(|v| v == "0");
-    if !asked || off || (proof && t.cbe.is_some()) {
+    if !asked || full_proof() || std::env::var("FTO_HALFWAY").is_ok_and(|v| v == "0") {
         return None;
     }
     let twin = cube.conjugate(&SWAP_AB)?;
@@ -1742,10 +1736,11 @@ fn through_halfway<I: AeIndex>(
     };
     let two_phase = TwoPhase {
         rest: &rest,
-        hand_over: t.cbe.is_some(),
+        passes: limits.is_optimal() && !limits.improve && !watch.improve,
     };
     Some(crate::halfway::search::solve(
         hw,
+        t.further.as_ref(),
         ix,
         &t.ae,
         cube,

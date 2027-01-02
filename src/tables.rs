@@ -1035,6 +1035,8 @@ pub struct Tables<I: AeIndex> {
     /// the tables of the search through the halfway set, which then runs first
     /// ([`Tables::load_halfway`])
     pub halfway: Option<crate::halfway::tables::Halfway>,
+    /// its optional table of moves from 10 moves away
+    pub further: Option<crate::halfway::tables::Further>,
 }
 
 pub fn table_dir(dir: Option<&Path>) -> PathBuf {
@@ -1168,6 +1170,7 @@ impl<I: AeIndex> Tables<I> {
             cbe: None,
             cbs: None,
             halfway: None,
+            further: None,
         }
     }
 
@@ -1315,6 +1318,7 @@ impl<I: AeIndex> Tables<I> {
             cbe,
             cbs,
             halfway: None,
+            further: None,
         };
         t.check_walks(&ae_path, &cb_path)?;
         Ok(t)
@@ -1333,7 +1337,12 @@ impl<I: AeIndex> Tables<I> {
             return Ok(());
         };
         let path = dir.join(FILE);
-        let h = match Halfway::load(&path, ix) {
+        let found = if Halfway::outdated(&path) {
+            Err(std::io::ErrorKind::NotFound.into())
+        } else {
+            Halfway::load(&path, ix)
+        };
+        let h = match found {
             Ok(h) => {
                 if verbose {
                     eprintln!(
@@ -1361,6 +1370,51 @@ impl<I: AeIndex> Tables<I> {
             Err(e) => return Err(e),
         };
         self.halfway = Some(h);
+        Ok(())
+    }
+
+    /// Load the table of moves from 10 moves away from the halfway set from `dir` (generating it
+    /// if needed), after [`Self::load_halfway`]: it makes that search about 1.4 times as fast, for
+    /// 0.77 GB. Does nothing with the small tier, whose A-centre/edge table does not tell which
+    /// states these are. `FTO_HALFWAY10=0` leaves it out (to compare).
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be read or written, or holds something else.
+    pub fn load_further(&mut self, dir: &Path, verbose: bool) -> std::io::Result<()> {
+        use crate::halfway::tables::{Further, FURTHER_BYTES, FURTHER_FILE};
+        let (Some(h), Some(ix)) = (&self.halfway, self.ae_ix.sym()) else {
+            return Ok(());
+        };
+        if !ix.chiral || std::env::var("FTO_HALFWAY10").is_ok_and(|v| v == "0") {
+            return Ok(());
+        }
+        let path = dir.join(FURTHER_FILE);
+        let f = match Further::load(&path, &self.ae) {
+            Ok(f) => {
+                if verbose {
+                    let mb = f.bytes() as f64 / 1e6;
+                    eprintln!("loaded {} ({mb:.1} MB)", path.display());
+                }
+                f
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::preflight::check_plan(&[crate::preflight::Planned {
+                    path: path.clone(),
+                    bytes: FURTHER_BYTES,
+                    // (the sets of turns of a quarter of the states as masks)
+                    working_set: FURTHER_BYTES / 2,
+                }])?;
+                if verbose {
+                    eprintln!("generating {} ...", path.display());
+                }
+                let f = Further::build(h, ix, &self.ae, verbose);
+                f.save(&path)?;
+                f
+            }
+            Err(e) => return Err(e),
+        };
+        self.further = Some(f);
         Ok(())
     }
 

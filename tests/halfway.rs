@@ -73,6 +73,51 @@ fn table_counts() {
     assert_eq!(h.words_total() as u64, WORDS);
 }
 
+/// The table of moves from 10 moves away, on the medium tier: sampled entries are the turns to
+/// the closer neighbours, and the search with it makes the same arrivals and proofs as without.
+#[test]
+#[ignore = "needs the medium tier's tables on disk (gen two-phase --tier medium)"]
+fn moves_from_ten_away() {
+    let dir = table_dir(None);
+    let mut t = Tables::load(&dir, AeSym::new(true), MoveSet::FACE, false).unwrap();
+    t.load_halfway(&dir, false).unwrap();
+    t.load_further(&dir, false).unwrap();
+    let (h, f) = (t.halfway.as_ref().unwrap(), t.further.as_ref().unwrap());
+    let (with, without) = f.check(h, &t.ae_ix, &t.ae, 1009).unwrap();
+    // (703,614,668 states are 10 moves away; 5% have one of the rarer sets of turns, which have
+    // no number and are left to the search)
+    let all = 703_614_668 / 1009;
+    assert!(
+        (with + without).abs_diff(all) < all / 100,
+        "{with} + {without}"
+    );
+    assert!(without * 15 < all, "{without} of {all}");
+    let mut rng = rng(9);
+    let cubes: Vec<(Vec<PhysMove>, Cube, Frame)> = (0..40)
+        .map(|i| {
+            let scr = scramble(&mut rng, 10 + i % 8);
+            let (c, fr) = scramble_to_cube(&scr);
+            (scr, c, fr)
+        })
+        .collect();
+    let all = |t: &T| -> Vec<Outcome> {
+        let one = |x: &(Vec<PhysMove>, Cube, Frame)| {
+            solve(t, x.1, x.2, &Limits::default(), Report::Quiet)
+        };
+        on_threads(4, || cubes.iter().map(one).collect())
+    };
+    let with = all(&t);
+    t.further = None;
+    let without = all(&t);
+    t.halfway = None;
+    let plain = all(&t);
+    for (((x, a), b), c) in cubes.iter().zip(&with).zip(&without).zip(&plain) {
+        check(&x.0, a);
+        assert!(a.optimal && b.optimal && c.optimal);
+        assert_eq!((a.length, b.length), (c.length, c.length));
+    }
+}
+
 #[test]
 fn tables_survive_the_disk() {
     let (_, t) = tables();
@@ -86,6 +131,12 @@ fn tables_survive_the_disk() {
     let again = dir.join("again");
     g.save(&again).unwrap();
     assert!(std::fs::read(&path).unwrap() == std::fs::read(&again).unwrap());
+    // a file of the first version is made again, and not mistaken for a broken one
+    assert!(!Halfway::outdated(&path) && !Halfway::outdated(&dir.join("none")));
+    let mut old = std::fs::read(&path).unwrap();
+    old[7] = b'1';
+    std::fs::write(&again, &old).unwrap();
+    assert!(Halfway::outdated(&again));
     // a file cut short, or with another size in its header, is refused
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.truncate(bytes.len() / 2);

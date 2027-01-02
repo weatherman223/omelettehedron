@@ -652,6 +652,56 @@ pub fn label_mask(v: &[u8; 16], l: u8) -> u16 {
     }
 }
 
+/// Bit mask of the lanes (0..12) where `a` and `b` are equal.
+#[inline(always)]
+#[allow(clippy::cast_ptr_alignment)] // unaligned loads
+pub fn eq_mask(a: &[u8; 16], b: &[u8; 16]) -> u16 {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(feature = "scalar")
+    ))]
+    // SAFETY: SSE2 is baseline on x86_64
+    unsafe {
+        use core::arch::x86_64::*;
+        let eq = _mm_cmpeq_epi8(
+            _mm_loadu_si128(a.as_ptr().cast::<__m128i>()),
+            _mm_loadu_si128(b.as_ptr().cast::<__m128i>()),
+        );
+        (_mm_movemask_epi8(eq).cast_unsigned() & 0xfff) as u16
+    }
+    #[cfg(all(target_arch = "aarch64", not(feature = "scalar")))]
+    // SAFETY: NEON is baseline on aarch64; the loads are of 16-byte arrays
+    unsafe {
+        use core::arch::aarch64::*;
+        neon_movemask(vceqq_u8(vld1q_u8(a.as_ptr()), vld1q_u8(b.as_ptr()))) & 0xfff
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(feature = "scalar")
+    ))]
+    // SAFETY: simd128 is enabled for this build; v128 loads may be unaligned
+    unsafe {
+        use core::arch::wasm32::*;
+        u8x16_bitmask(u8x16_eq(
+            v128_load(a.as_ptr().cast()),
+            v128_load(b.as_ptr().cast()),
+        )) & 0xfff
+    }
+    #[cfg(any(
+        feature = "scalar",
+        not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))
+    ))]
+    {
+        (0..12).fold(0, |m, i| m | u16::from(a[i] == b[i]) << i)
+    }
+}
+
 /// Bit masks of the positions (0..12) holding labels 0, 1, 2, 3.
 #[inline(always)]
 #[allow(clippy::cast_ptr_alignment)] // unaligned load
@@ -768,6 +818,9 @@ mod tests {
                 want_m[labels[p] as usize] |= 1 << p;
             }
             assert_eq!(masks(&labels), want_m);
+            let other: [u8; 16] = std::array::from_fn(|_| rng.gen_range(0..4));
+            let same = (0..12).fold(0, |m, i| m | u16::from(labels[i] == other[i]) << i);
+            assert_eq!(eq_mask(&labels, &other), same);
             for l in 0..4u8 {
                 assert_eq!(label_mask(&labels, l), want_m[l as usize]);
             }

@@ -50,6 +50,7 @@ fn null_tables(moves: MoveSet) -> Tables<AeSym> {
         cbe: None,
         cbs: None,
         halfway: None,
+        further: None,
     }
 }
 

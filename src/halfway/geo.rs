@@ -61,7 +61,7 @@ pub struct Full {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct Bce {
-    /// colour (class index) of each B-centre slot
+    /// colour (class index) of each B-centre slot; slot `i` is the centre next to slot `i` of `c`
     pub b: V,
     /// home slot of the B-face corner sticker in each slot (slot = vertex + 6 * which of its
     /// two)
@@ -101,6 +101,8 @@ pub struct Geo {
     /// image of each turn under each symmetry, and under its inverse
     pub turn: [[u8; N_TURNS]; 32],
     pub turn_inv: [[u8; N_TURNS]; 32],
+    /// B-face (class index) of each corner sticker slot, so the colour of each corner sticker
+    corner_face: V,
     /// A-triple of each edge piece
     atri: V,
     /// gather of one edge position per A-face into lanes 0..4
@@ -136,7 +138,8 @@ impl Geo {
         // A-face ones); a turn or class-preserving symmetry permutes each part's
         let cslot: [usize; 12] = std::array::from_fn(|i| d.corner_slots[i % 6][1 + 2 * (i / 6)]);
         let eslot: [usize; 12] = std::array::from_fn(|e| d.edge_slots[e][0]);
-        let slots = [&d.a_pos, &d.b_pos, &cslot, &eslot];
+        let bslot = centre_slots();
+        let slots = [&d.a_pos, &bslot, &cslot, &eslot];
         let find = |k: usize, st: usize| slots[k].iter().position(|&x| x == st).unwrap_or(0) as u8;
         let mut a = [[0u8; 16]; N_TURNS];
         let mut r = [Bce::ZERO; N_TURNS];
@@ -182,7 +185,8 @@ impl Geo {
                 let q = find(2, sm.index_of(mat_vec(mat, sm.st[cslot[i]].p)));
                 relabel[t].c[i] = q;
                 repos[t].c[q as usize] = p;
-                repos[t].b[s.b_pos[t][i] as usize] = p;
+                let q = find(1, sm.index_of(mat_vec(mat, sm.st[bslot[i]].p)));
+                repos[t].b[q as usize] = p;
                 repos[t].e[s.e_pos[t][i] as usize] = p;
             }
             turn[t] = turn_map(mat);
@@ -222,7 +226,7 @@ impl Geo {
         }
         let mut twin_e = ([0u8; 16], [0x80u8; 16]);
         for p in 0..12u8 {
-            let q = sm.index_of(mat_vec(&SWAP_AB, sm.st[d.b_pos[p as usize]].p));
+            let q = sm.index_of(mat_vec(&SWAP_AB, sm.st[bslot[p as usize]].p));
             twin_a.1[find(0, q) as usize] = p;
             // (an edge's B-face sticker lands on the A-face slot of its image)
             let q = sm.index_of(mat_vec(&SWAP_AB, sm.st[d.edge_slots[p as usize][1]].p));
@@ -238,6 +242,9 @@ impl Geo {
             repos,
             turn,
             turn_inv,
+            corner_face: std::array::from_fn(|i| {
+                cslot.get(i).map_or(0, |&s| class_index(s / 9) as u8)
+            }),
             atri,
             esel,
             norm,
@@ -253,7 +260,9 @@ impl Geo {
         let mut a = [0u8; 16];
         let mut r = Bce::ZERO;
         a[..12].copy_from_slice(&cube.xa);
-        r.b[..12].copy_from_slice(&cube.xb);
+        for (x, s) in r.b.iter_mut().zip(centre_slots()) {
+            *x = cube.xb[centre_index(s)];
+        }
         r.e[..12].copy_from_slice(&cube.ep);
         for v in 0..6 {
             for j in 0..2 {
@@ -390,6 +399,13 @@ impl Geo {
         x
     }
 
+    /// Which B-centres have the colour of the corner sticker next to them (all 12 exactly in
+    /// `H_A`, for a position of `S`). Any relabelling keeps it.
+    #[inline(always)]
+    pub fn pairs(&self, b: &V, c: &V) -> u16 {
+        eq_mask(b, &shuffle(&self.corner_face, c))
+    }
+
     /// Hash of a position of `S`, the same for all rotations of the puzzle.
     #[inline(always)]
     pub fn hash(&self, x: &Bce) -> u64 {
@@ -405,6 +421,13 @@ impl Geo {
         let h = (h ^ h >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         h ^ h >> 32
     }
+}
+
+/// The B-centre sticker next to each corner sticker of [`Bce::c`].
+fn centre_slots() -> [usize; 12] {
+    // (on a face, sticker `3 * kind + j`: corner `j` is next to centre `j`)
+    let d = defs();
+    std::array::from_fn(|i| d.corner_slots[i % 6][1 + 2 * (i / 6)] + 6)
 }
 
 /// `N` lanes of `v` from lane `i`, as an integer.
@@ -581,6 +604,8 @@ mod tests {
                 let m = 2 * A_FACES[rng.gen_range(0..4)] + rng.gen_range(0..2);
                 x = q.apply(&x, m);
             }
+            // (by A-turns alone, each centre keeps the corner sticker next to it)
+            assert_eq!(q.pairs(&x.r.b, &x.r.c), 0xfff);
             for i in (1..12).rev() {
                 let j = rng.gen_range(0..=i);
                 x.r.b.swap(i, j);
@@ -592,6 +617,7 @@ mod tests {
             let g = rng.gen_range(0..12);
             let z = q.sym(&x.r, g, 0);
             assert_eq!((q.pack(&z), q.hash(&z)), (k, q.hash(&x.r)));
+            assert_eq!(q.pairs(&z.b, &z.c), q.pairs(&x.r.b, &x.r.c));
         }
     }
 }

@@ -95,7 +95,7 @@ pub fn halfway<I: AeIndex>(
     dir: &Path,
     verbose: bool,
 ) -> Result<(), Error> {
-    use omelettehedron::halfway::tables::FILE;
+    use omelettehedron::halfway::tables::{Halfway as HalfwayTables, FILE, FURTHER_FILE};
     let auto = tab.halfway == Halfway::Auto;
     let want = match tab.halfway {
         Halfway::Off => false,
@@ -116,26 +116,37 @@ pub fn halfway<I: AeIndex>(
             "--halfway on needs the small, medium or large tier, and face turns only".into(),
         );
     }
-    if auto && !generate && !dir.join(FILE).exists() {
-        if verbose {
-            eprintln!(
-                "no {FILE}: `omelettehedron gen two-phase --tier {}` makes it (0.5 GB): \
-                 short solutions several times sooner",
-                tier.name()
-            );
+    // (no room for a table to generate: solve without it)
+    let load = |file: &str, have: bool, r: &mut dyn FnMut() -> std::io::Result<()>| {
+        if auto && !generate && !have {
+            if verbose {
+                eprintln!(
+                    "no {file}: `omelettehedron gen two-phase --tier {}` makes it, for faster \
+                     solutions",
+                    tier.name()
+                );
+            }
+            return Ok(());
         }
+        match r() {
+            Err(e) if auto && e.kind() == std::io::ErrorKind::Other => {
+                if verbose {
+                    eprintln!("going on without {file}: {e}");
+                }
+                Ok(())
+            }
+            r => r.map_err(|e| table_error(dir, &e)),
+        }
+    };
+    let path = dir.join(FILE);
+    let have = path.exists() && !HalfwayTables::outdated(&path);
+    load(FILE, have, &mut || t.load_halfway(dir, verbose))?;
+    if t.halfway.is_none() || tier == Tier::Small {
         return Ok(());
     }
-    match t.load_halfway(dir, verbose) {
-        // (no room: solve without it)
-        Err(e) if auto && e.kind() == std::io::ErrorKind::Other => {
-            if verbose {
-                eprintln!("going on without {FILE}: {e}");
-            }
-            Ok(())
-        }
-        r => r.map_err(|e| table_error(dir, &e)),
-    }
+    load(FURTHER_FILE, dir.join(FURTHER_FILE).exists(), &mut || {
+        t.load_further(dir, verbose)
+    })
 }
 
 /// Load (generating if needed) the two-phase tables of `$tier` with the options `$tab`, saying

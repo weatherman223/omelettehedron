@@ -114,8 +114,9 @@ pub struct TableArgs {
     pub min_free_memory: f64,
     /// Two-phase solver, face turns: search through the halfway set first (positions whose
     /// A-centres are solved and whose edges are home up to cycling), which finds short solutions
-    /// several times sooner. It needs halfway.prun (0.5 GB). auto: with the medium and large
-    /// tiers; on: also with the small tier
+    /// several times sooner. It needs halfway.prun (0.5 GB) and, with medium and large,
+    /// halfway10.prun (0.8 GB). auto: with the medium and large tiers; on: also with the small
+    /// tier
     #[arg(long, value_enum, default_value_t = Halfway::Auto, value_name = "WHEN")]
     pub halfway: Halfway,
 }
